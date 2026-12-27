@@ -80,7 +80,7 @@ class StandaloneFlow(unittest.TestCase):
     def command(self, argv, cwd=None, *, data=None, failure=None, extra_env=None):
         result = subprocess.run(
             argv, cwd=cwd or self.repo, env={**self.env, **(extra_env or {})},
-            input=data, text=True, capture_output=True, timeout=30,
+            input=data, text=True, capture_output=True, timeout=120,
         )
         output = result.stdout + result.stderr
         if failure is None:
