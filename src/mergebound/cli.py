@@ -1,0 +1,325 @@
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from .config import Config, FILENAME, committed_config
+from .git import (
+    FlowError, branch_ref, checkout_root, current_remote_refs,
+    fetch_base, git, reject_git_overrides, remote_repository, require_clean,
+    run, worktree_records,
+)
+from .state import Records, lifecycle_lock
+
+
+def feature_path(primary, name):
+    return primary.parent / f"{primary.name}-worktrees" / name
+
+
+def primary_checkout(root, integration):
+    primary = worktree_records(root)[0]
+    if Path(primary["worktree"]) != root or branch_ref(root) != f"refs/heads/{integration}":
+        raise FlowError(f"Use the primary checkout on the integration branch ({integration}).")
+
+
+def initialize(root, args):
+    ref = branch_ref(root)
+    if args.integration is None and not ref.startswith("refs/heads/"):
+        raise FlowError("Check out the integration branch before running fh init.")
+    integration = args.integration or ref.removeprefix("refs/heads/")
+    config = Config(args.remote, integration, tuple(args.check)).validate(root)
+    primary_checkout(root, integration)
+    remote_repository(root, config.remote)
+    config.write(root)
+    print(f"Created {FILENAME}. Review it, then commit and publish it on {integration}.")
+
+
+def start(root, name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name):
+        raise FlowError("Use 1–63 lowercase letters, digits or hyphens, starting with a letter or digit.")
+    config = committed_config(root, "HEAD")
+    primary_checkout(root, config.integration)
+    require_clean(root)
+    repo = remote_repository(root, config.remote)
+    target = feature_path(root, name)
+    branch = f"feature/{name}"
+    if target.parent.is_symlink() or target.is_symlink() or target.exists():
+        raise FlowError(f"Worktree path is occupied or uses a symlink: {target}")
+    if git(root, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}"):
+        raise FlowError(f"Feature branch already exists: {branch}")
+    base = fetch_base(root, *config.target())
+    if config.target() != committed_config(root, base).target():
+        raise FlowError("The published integration configuration changed. Update the primary checkout.")
+    primary_checkout(root, config.integration)
+    require_clean(root)
+    target.parent.mkdir(exist_ok=True)
+    git(root, "worktree", "add", "--no-track", "-b", branch, str(target), base, capture=False)
+    Records(target).write("assignment", {
+        "feature": name,
+        "remote": config.remote,
+        "integration": config.integration,
+        "repository": repo,
+        "worktree": str(target),
+    })
+    print(f"Worktree {target}\nBranch {branch}\nIntegration base {base}")
+
+
+@dataclass(frozen=True)
+class Feature:
+    root: Path
+    name: str
+    remote: str
+    integration: str
+    repository: str
+
+    @property
+    def branch(self):
+        return f"feature/{self.name}"
+
+    @property
+    def head_ref(self):
+        return f"refs/heads/{self.branch}"
+
+    @property
+    def base_ref(self):
+        return f"refs/heads/{self.integration}"
+
+    @classmethod
+    def load(cls, root, records):
+        assignment = records.read("assignment")
+        if not isinstance(assignment, dict) or assignment.get("worktree") != str(root):
+            raise FlowError("Use the assigned feature checkout created by fh start.")
+        fields = ("feature", "remote", "integration", "repository")
+        if not all(isinstance(assignment.get(key), str) and assignment[key] for key in fields):
+            raise FlowError("Invalid Mergebound worktree assignment.")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", assignment["feature"]):
+            raise FlowError("Invalid Mergebound feature name in worktree assignment.")
+        feature = cls(root, *(assignment[key] for key in fields))
+        feature.validate()
+        return feature
+
+    def validate(self):
+        checkout_root(self.root)
+        primary, *linked = worktree_records(self.root)
+        target = feature_path(Path(primary["worktree"]), self.name)
+        if target != self.root or target.parent.is_symlink() or target.is_symlink():
+            raise FlowError(f"Wrong feature worktree. Expected {target}.")
+        matching = [record for record in linked if record.get("branch") == self.head_ref]
+        ref = branch_ref(self.root)
+        if ref != self.head_ref:
+            raise FlowError(f"Expected branch {self.branch}; found {ref.removeprefix('refs/heads/')}.")
+        if len(matching) != 1 or matching[0].get("worktree") != str(self.root):
+            raise FlowError("Git worktree registration does not match the assignment.")
+        if "locked" in matching[0] or "prunable" in matching[0]:
+            raise FlowError("The assigned Git worktree is locked or prunable.")
+        if remote_repository(self.root, self.remote) != self.repository:
+            raise FlowError("The configured GitHub repository changed since fh start.")
+        require_clean(self.root)
+        return git(self.root, "rev-parse", "HEAD")
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    feature: Feature
+    head: str
+    base: str
+    config: Config
+
+    @classmethod
+    def capture(cls, feature):
+        head = feature.validate()
+        base = fetch_base(feature.root, feature.remote, feature.integration)
+        config = committed_config(feature.root, base)
+        if config.target() != (feature.remote, feature.integration):
+            raise FlowError("The published remote or integration branch changed since fh start.")
+        snapshot = cls(feature, head, base, config)
+        snapshot.verify_local()
+        print(f"Feature head {head}\nIntegration base ({feature.integration}) {base}", flush=True)
+        return snapshot
+
+    def identity(self):
+        return {
+            "repository": self.feature.repository,
+            "remote": self.feature.remote,
+            "branch": self.feature.branch,
+            "integration": self.feature.integration,
+            "head": self.head,
+            "base": self.base,
+        }
+
+    def require_integrated(self):
+        git(
+            self.feature.root, "merge-base", "--is-ancestor", self.base, self.head,
+            label=f"Update your feature with {self.feature.remote}/{self.feature.integration} before verification",
+        )
+        if self.base == self.head:
+            raise FlowError("Commit a feature change before verification.")
+
+    def verify_local(self):
+        if self.feature.validate() != self.head:
+            raise FlowError("Feature head changed during the operation. Repeat fh check and fh review.")
+
+    def verify_remote(self, submitted=False):
+        feature = self.feature
+        refs = current_remote_refs(
+            feature.root, feature.remote, feature.base_ref, feature.head_ref,
+        )
+        if refs.get(feature.base_ref) != self.base:
+            raise FlowError("Integration base moved. Update the feature and repeat fh check and fh review.")
+        if submitted and refs.get(feature.head_ref) != self.head:
+            raise FlowError("The remote feature head does not match the checked commit.")
+
+    def record(self, records, name):
+        records.write(name, {
+            "snapshot": self.identity(),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        })
+
+    def require_record(self, records, name):
+        record = records.read(name)
+        if not isinstance(record, dict) or record.get("snapshot") != self.identity():
+            raise FlowError(f"Missing or stale {name} evidence. Run fh {name} for this head and base.")
+
+
+def check(snapshot, records):
+    records.clear("check")
+    snapshot.require_integrated()
+    env = dict(os.environ, FH_HEAD=snapshot.head, FH_BASE=snapshot.base)
+    for number, command in enumerate(snapshot.config.checks, start=1):
+        print(f"Running check {number} of {len(snapshot.config.checks)}", flush=True)
+        run(snapshot.feature.root, "/bin/sh", "-c", command, capture=False, env=env,
+            label=f"Check {number}")
+        snapshot.verify_local()
+    snapshot.verify_remote()
+    snapshot.verify_local()
+    snapshot.record(records, "check")
+    print("Checks passed.", flush=True)
+
+
+def review(snapshot, records):
+    snapshot.require_record(records, "check")
+    snapshot.require_integrated()
+    snapshot.verify_local()
+    git(snapshot.feature.root, "--no-pager", "diff", "--no-ext-diff", "--no-textconv",
+        snapshot.base, snapshot.head, "--", capture=False)
+    if input("Type reviewed to record your review of this diff: ") != "reviewed":
+        raise FlowError("Review confirmation was declined.")
+    snapshot.verify_remote()
+    snapshot.verify_local()
+    snapshot.record(records, "review")
+    print("Advisory review recorded.")
+
+
+def github(root, method, endpoint, *, fields=(), payload=None):
+    arguments = ["api", "--hostname", "github.com", "--method", method, endpoint]
+    for field in fields:
+        arguments.extend(("-f", field))
+    if payload is not None:
+        arguments.extend(("--input", "-"))
+    data = json.dumps(payload) if payload is not None else None
+    return json.loads(run(root, "gh", *arguments, data=data))
+
+
+def verified_pr_url(snapshot, value, *, before_push=False):
+    feature = snapshot.feature
+    if not isinstance(value, dict) or value.get("state") != "open":
+        raise FlowError("GitHub did not return an open pull request.")
+    for side, ref in (("head", feature.branch), ("base", feature.integration)):
+        record = value.get(side)
+        repo = record.get("repo") if isinstance(record, dict) else None
+        repository = repo.get("full_name") if isinstance(repo, dict) else None
+        if (
+            not isinstance(repository, str)
+            or repository.lower() != feature.repository
+            or record.get("ref") != ref
+        ):
+            raise FlowError(f"GitHub pull request {side} differs from the verified repository or ref.")
+    if not before_push and value["head"].get("sha") != snapshot.head:
+        raise FlowError("GitHub pull request head does not match the verified commit. Retry fh pr.")
+    number = value.get("number")
+    if type(number) is not int or number < 1:
+        raise FlowError("GitHub did not return a valid pull request number.")
+    return f"https://github.com/{feature.repository}/pull/{number}"
+
+
+def submit(snapshot, records, title, body_file):
+    snapshot.require_record(records, "review")
+    snapshot.require_record(records, "check")
+    if not title.strip():
+        raise FlowError("Provide a nonempty pull request title.")
+    body = body_file.read_text(encoding="utf-8")
+    feature = snapshot.feature
+    root = feature.root
+    endpoint = f"repos/{feature.repository}/pulls"
+    owner = feature.repository.split("/", 1)[0]
+    matches = github(root, "GET", endpoint, fields=(
+        "state=open", f"head={owner}:{feature.branch}", f"base={feature.integration}", "per_page=100",
+    ))
+    if not isinstance(matches, list) or len(matches) > 1:
+        raise FlowError("GitHub did not return an unambiguous pull request result.")
+    if matches:
+        # An existing PR may still point to the previous feature commit before the push.
+        verified_pr_url(snapshot, matches[0], before_push=True)
+    check(snapshot, records)
+    snapshot.require_record(records, "review")
+    snapshot.verify_local()
+    git(root, "-c", f"remote.{feature.remote}.mirror=false", "push", "--no-follow-tags",
+        "--recurse-submodules=no", feature.remote, f"{snapshot.head}:{feature.head_ref}", capture=False)
+    snapshot.verify_remote(submitted=True)
+    snapshot.verify_local()
+    if matches:
+        value = github(root, "GET", f"{endpoint}/{matches[0]['number']}")
+    else:
+        value = github(root, "POST", endpoint, payload={
+            "head": feature.branch, "base": feature.integration, "title": title, "body": body,
+        })
+    url = verified_pr_url(snapshot, value)
+    # GitHub PR metadata can report a historical base SHA. Read the live refs.
+    snapshot.verify_remote(submitted=True)
+    print(url)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog="fh", description="Verify and submit committed feature work.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init", help="Write the project configuration")
+    init.add_argument("--remote", default="origin")
+    init.add_argument("--integration", help="Integration branch (defaults to the current branch)")
+    init.add_argument("--check", action="append", required=True, help="Shell command (repeat to add more checks)")
+    commands.add_parser("start", help="Create an isolated feature worktree").add_argument("feature")
+    commands.add_parser("check", help="Run project checks for the committed feature")
+    commands.add_parser("review", help="Inspect the exact diff and record an advisory review")
+    pr = commands.add_parser("pr", help="Push the verified feature and open or report its PR")
+    pr.add_argument("--title", required=True)
+    pr.add_argument("--body-file", type=Path, required=True)
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    root = Path.cwd().resolve()
+    try:
+        reject_git_overrides()
+        checkout_root(root)
+        with lifecycle_lock(root):
+            if args.command == "init":
+                initialize(root, args)
+            elif args.command == "start":
+                start(root, args.feature)
+            else:
+                records = Records(root)
+                snapshot = Snapshot.capture(Feature.load(root, records))
+                if args.command == "check":
+                    check(snapshot, records)
+                elif args.command == "review":
+                    review(snapshot, records)
+                else:
+                    submit(snapshot, records, args.title, args.body_file)
+        return 0
+    except (FlowError, OSError, ValueError, EOFError, KeyboardInterrupt) as error:
+        print(f"fh: {error or 'Operation cancelled.'}", file=sys.stderr)
+        return 1
