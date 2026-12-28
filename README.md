@@ -4,12 +4,30 @@
 
 ## Install
 
+### Homebrew
+
+```sh
+brew tap stevoperisic/klesar https://github.com/stevoPerisic/klesar.git
+brew install stevoperisic/klesar/klesar
+```
+
+Homebrew installs Git, the GitHub CLI, and Python as dependencies. Once the tap is set up, use `brew upgrade stevoperisic/klesar/klesar` to upgrade.
+
+### From source
+
 Use macOS or Linux with Python 3.11+, Git 2.36+, and the GitHub CLI. From a local checkout of klesar, install into a dedicated virtual environment:
 
 ```sh
 python3 -m venv ~/.venvs/klesar
 ~/.venvs/klesar/bin/python -m pip install .
 export PATH="$HOME/.venvs/klesar/bin:$PATH"
+```
+
+### GitHub access
+
+After either installation, check the command and sign in to GitHub.
+
+```sh
 klesar --help
 gh auth login --hostname github.com
 ```
