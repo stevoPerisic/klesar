@@ -25,6 +25,17 @@ def github(args):
     with path.with_suffix(".log").open("a", encoding="utf-8") as log:
         log.write(f"{method} {endpoint}\n")
 
+    listing = method == "GET" and not endpoint.endswith("/17")
+    requested_state = "open"
+    if listing:
+        requested_state = flags[1].removeprefix("state=")
+        assert requested_state in {"open", "closed"}, flags
+        assert flags == [
+            "-f", f"state={requested_state}", "-f", "head=example:feature/frost-dates",
+            "-f", "base=release/stable", "-f", "per_page=100",
+            *(["-f", "page=1"] if requested_state == "closed" else []),
+        ], flags
+
     if method == "POST":
         assert flags == ["--input", "-"], flags
         assert not path.exists()
@@ -34,27 +45,31 @@ def github(args):
         assert data["body"] == "Records the first frost date.\n", data
         path.write_text(json.dumps(data), encoding="utf-8")
     elif not path.exists():
-        assert method == "GET" and not endpoint.endswith("/17")
-        assert flags == [
-            "-f", "state=open", "-f", "head=example:feature/frost-dates",
-            "-f", "base=release/stable", "-f", "per_page=100",
-        ], flags
+        assert listing
         print("[]")
         return
 
     data = json.loads(path.read_text(encoding="utf-8"))
+    state = data.get("state", "open")
+    if listing and requested_state != state:
+        print("[]")
+        return
     head_repo = os.environ.get("FIXTURE_PR_HEAD_REPO", "Example/Cedar-Almanac")
     result = {
-        "state": "open",
+        "state": state,
+        "merged_at": data.get("merged_at"),
         "number": 17,
-        "head": {"ref": data["head"], "sha": remote_commit(data["head"]), "repo": {"full_name": head_repo}},
+        "head": {
+            "ref": data["head"], "sha": data.get("head_sha") or remote_commit(data["head"]),
+            "repo": {"full_name": head_repo},
+        },
         "base": {
             "ref": data["base"],
             "sha": os.environ.get("FIXTURE_PR_BASE_SHA") or remote_commit(data["base"]),
             "repo": {"full_name": "Example/Cedar-Almanac"},
         },
     }
-    print(json.dumps([result] if method == "GET" and not endpoint.endswith("/17") else result))
+    print(json.dumps([result] if listing else result))
 
 
 def ssh(args):

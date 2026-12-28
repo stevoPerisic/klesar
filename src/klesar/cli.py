@@ -20,6 +20,11 @@ def feature_path(primary, name):
     return primary.parent / f"{primary.name}-worktrees" / name
 
 
+def validate_feature_name(name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name):
+        raise FlowError("Use 1–63 lowercase letters, digits or hyphens, starting with a letter or digit.")
+
+
 def primary_checkout(root, integration):
     primary = worktree_records(root)[0]
     if Path(primary["worktree"]) != root or branch_ref(root) != f"refs/heads/{integration}":
@@ -39,8 +44,7 @@ def initialize(root, args):
 
 
 def start(root, name):
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name):
-        raise FlowError("Use 1–63 lowercase letters, digits or hyphens, starting with a letter or digit.")
+    validate_feature_name(name)
     config = committed_config(root, "HEAD")
     primary_checkout(root, config.integration)
     require_clean(root)
@@ -224,19 +228,20 @@ def github(root, method, endpoint, *, fields=(), payload=None):
     return json.loads(run(root, "gh", *arguments, data=data))
 
 
+def pr_ref_matches(feature, value, side):
+    record = value.get(side)
+    repo = record.get("repo") if isinstance(record, dict) else None
+    repository = repo.get("full_name") if isinstance(repo, dict) else None
+    ref = feature.branch if side == "head" else feature.integration
+    return isinstance(repository, str) and repository.lower() == feature.repository and record.get("ref") == ref
+
+
 def verified_pr_url(snapshot, value, *, before_push=False):
     feature = snapshot.feature
     if not isinstance(value, dict) or value.get("state") != "open":
         raise FlowError("GitHub did not return an open pull request.")
-    for side, ref in (("head", feature.branch), ("base", feature.integration)):
-        record = value.get(side)
-        repo = record.get("repo") if isinstance(record, dict) else None
-        repository = repo.get("full_name") if isinstance(repo, dict) else None
-        if (
-            not isinstance(repository, str)
-            or repository.lower() != feature.repository
-            or record.get("ref") != ref
-        ):
+    for side in ("head", "base"):
+        if not pr_ref_matches(feature, value, side):
             raise FlowError(f"GitHub pull request {side} differs from the verified repository or ref.")
     if not before_push and value["head"].get("sha") != snapshot.head:
         raise FlowError("GitHub pull request head does not match the verified commit. Retry klesar pr.")
@@ -283,6 +288,95 @@ def submit(snapshot, records, title, body_file):
     print(url)
 
 
+def merged_pr_number(root, feature, head):
+    owner = feature.repository.split("/", 1)[0]
+    page = 1
+    while True:
+        matches = github(root, "GET", f"repos/{feature.repository}/pulls", fields=(
+            "state=closed", f"head={owner}:{feature.branch}", f"base={feature.integration}",
+            "per_page=100", f"page={page}",
+        ))
+        if not isinstance(matches, list):
+            raise FlowError("GitHub did not return a pull request list.")
+        for value in matches:
+            if (
+                isinstance(value, dict) and value.get("state") == "closed" and value.get("merged_at")
+                and pr_ref_matches(feature, value, "head") and pr_ref_matches(feature, value, "base")
+                and value["head"].get("sha") == head
+            ):
+                number = value.get("number")
+                if type(number) is int and number > 0:
+                    return number
+        if len(matches) < 100:
+            raise FlowError("Cleanup requires a merged pull request matching the current local feature commit.")
+        page += 1
+
+
+def ignored_paths(root):
+    paths = git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+    return sorted(filter(None, paths.split("\0")))
+
+
+def clean(root, name, *, dry_run, yes, discard_ignored):
+    validate_feature_name(name)
+    primary, *linked = worktree_records(root)
+    if Path(primary["worktree"]) != root:
+        raise FlowError(f"Run klesar clean {name} from the primary checkout: {primary['worktree']}")
+
+    target = feature_path(root, name)
+    if target.parent.is_symlink() or target.is_symlink():
+        raise FlowError(f"Worktree path uses a symlink: {target}")
+
+    registered = any(record.get("worktree") == str(target) for record in linked)
+    if registered:
+        if not target.is_dir():
+            raise FlowError(f"The registered feature worktree is missing: {target}")
+        feature = Feature.load(target, Records(target))
+        head = feature.validate()
+        ignored = ignored_paths(target)
+    else:
+        if target.exists():
+            raise FlowError(f"The path belongs to an unassigned worktree or directory: {target}")
+        # Worktree removal and ref removal are separate Git operations. A retry can finish the second.
+        config = committed_config(root, "HEAD")
+        feature = Feature(target, name, *config.target(), remote_repository(root, config.remote))
+        if any(record.get("branch") == feature.head_ref for record in linked):
+            raise FlowError(f"The local branch {feature.branch} is checked out in another worktree.")
+        refs = git(root, "for-each-ref", "--format=%(refname) %(objectname)", feature.head_ref)
+        head = dict(line.split(" ", 1) for line in refs.splitlines()).get(feature.head_ref)
+        if head is None:
+            raise FlowError(f"No assigned worktree or local branch for {name}.")
+        ignored = []
+
+    number = merged_pr_number(root, feature, head)
+    print(f"Merged pull request https://github.com/{feature.repository}/pull/{number}")
+    if registered:
+        print(f"Remove worktree {target} (including its Klesar records)")
+    print(f"Delete local branch {feature.branch} at {head}")
+    if ignored:
+        print("Ignored paths that will be removed with the worktree:")
+        for path in ignored:
+            print(f"  {path!r}")
+    if dry_run:
+        return
+    if yes and ignored and not discard_ignored:
+        raise FlowError("Review the listed paths, then run interactively or pass --yes --discard-ignored.")
+    if not yes and input("Proceed with cleanup? [y/N] ").strip().lower() not in {"y", "yes"}:
+        print("Cleanup cancelled.")
+        return
+
+    if registered:
+        if feature.validate() != head or ignored_paths(target) != ignored:
+            raise FlowError("The feature or ignored paths changed during preview. Rerun klesar clean.")
+        git(root, "worktree", "remove", str(target), capture=False)
+        print(f"Removed worktree {target}", flush=True)
+    if any(record.get("branch") == feature.head_ref for record in worktree_records(root)):
+        raise FlowError(f"The local branch {feature.branch} is now checked out in a worktree.")
+    git(root, "update-ref", "--no-deref", "-d", feature.head_ref, head,
+        label=f"Delete local branch {feature.branch}")
+    print(f"Deleted local branch {feature.branch}")
+
+
 def parse_args():
     parser = argparse.ArgumentParser(prog="klesar", description="Verify and submit committed feature work.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -296,6 +390,12 @@ def parse_args():
     pr = commands.add_parser("pr", help="Push the verified feature and open or report its PR")
     pr.add_argument("--title", required=True)
     pr.add_argument("--body-file", type=Path, required=True)
+    cleanup = commands.add_parser("clean", help="Remove the local worktree and branch after its PR merges")
+    cleanup.add_argument("feature", help="Feature name passed to klesar start")
+    confirmation = cleanup.add_mutually_exclusive_group()
+    confirmation.add_argument("--dry-run", action="store_true", help="Preview what would be removed")
+    confirmation.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    cleanup.add_argument("--discard-ignored", action="store_true", help="Allow --yes to remove ignored paths")
     return parser.parse_args()
 
 
@@ -310,6 +410,8 @@ def main():
                 initialize(root, args)
             elif args.command == "start":
                 start(root, args.feature)
+            elif args.command == "clean":
+                clean(root, args.feature, dry_run=args.dry_run, yes=args.yes, discard_ignored=args.discard_ignored)
             else:
                 records = Records(root)
                 snapshot = Snapshot.capture(Feature.load(root, records))

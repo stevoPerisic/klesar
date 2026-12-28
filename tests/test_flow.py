@@ -125,6 +125,20 @@ class StandaloneFlow(unittest.TestCase):
         directory = self.git("rev-parse", "--path-format=absolute", "--git-dir", cwd=self.target)
         return Path(directory) / "klesar" / f"{name}.json"
 
+    def close_pr(self, *, merged):
+        data = json.loads(self.pr_file.read_text(encoding="utf-8"))
+        data.update(state="closed", head_sha=self.git("rev-parse", "HEAD", cwd=self.target))
+        if merged:
+            self.git("fetch", "delivery")
+            self.git("merge", "--squash", f"delivery/{FEATURE}")
+            self.git("commit", "-m", "Squash merge frost dates")
+            self.git("push", "delivery", STABLE)
+            data["merged_at"] = "2026-12-28T12:00:00Z"
+        self.pr_file.write_text(json.dumps(data), encoding="utf-8")
+
+    def clean(self, *args, **kwargs):
+        return self.klesar("clean", "frost-dates", *args, **kwargs)
+
     def test_install_to_pr_and_idempotent_retry(self):
         base = self.advance_integration()
         # The primary checkout can be behind; feature creation uses the fetched remote commit.
@@ -295,6 +309,61 @@ class StandaloneFlow(unittest.TestCase):
         self.klesar("check", cwd=self.target, failure="tracked and untracked changes")
         self.klesar("check", cwd=self.target, failure="GIT_DIR",
                 extra_env={"GIT_DIR": str(self.repo / ".git")})
+
+    def test_clean_previews_and_removes_worktree_branch_and_ignored_artifacts_after_squash_merge(self):
+        self.git("config", "core.excludesFile", str(self.sandbox / "excludes"))
+        (self.sandbox / "excludes").write_text(".env\nbuild/\n", encoding="utf-8")
+        self.prepare_review()
+        self.pr()
+        self.close_pr(merged=True)
+        self.git("push", "delivery", "--delete", FEATURE)
+        (self.target / ".env").touch()
+        (self.target / "build").mkdir()
+        (self.target / "build" / "result.txt").touch()
+        records = self.metadata("assignment").parent
+
+        preview = self.clean("--dry-run")
+        for value in ("/pull/17", str(self.target), FEATURE, "'.env'", "'build/'"):
+            self.assertIn(value, preview)
+        self.clean("--yes", failure="--yes --discard-ignored")
+        self.assertIn("Cleanup cancelled", self.clean(data="\n"))
+        self.assertTrue(records.exists())
+        self.assertTrue((self.target / "build" / "result.txt").exists())
+        self.clean(data="y\n")
+        self.assertFalse(self.target.exists())
+        self.assertFalse(records.exists())
+        self.assertFalse(self.git("for-each-ref", f"refs/heads/{FEATURE}"))
+
+    def test_clean_refuses_open_closed_unmerged_and_divergent_features(self):
+        self.prepare_review()
+        self.pr()
+        self.clean("--yes", failure="requires a merged pull request")
+        self.close_pr(merged=False)
+        self.clean("--yes", failure="requires a merged pull request")
+        self.close_pr(merged=True)
+        self.clean("--yes", failure="requires a merged pull request",
+                   extra_env={"FIXTURE_PR_HEAD_REPO": "fork/cedar-almanac"})
+        self.git("commit", "--allow-empty", "-m", "Unmerged local work", cwd=self.target)
+        self.clean("--yes", failure="requires a merged pull request")
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.git("for-each-ref", f"refs/heads/{FEATURE}"))
+
+    def test_clean_refuses_local_changes_and_can_finish_branch_removal_after_interruption(self):
+        self.prepare_review()
+        self.pr()
+        self.close_pr(merged=True)
+        self.clean("--yes", cwd=self.target, failure="primary checkout")
+        pending = self.target / "notes.txt"
+        pending.touch()
+        self.clean("--yes", "--discard-ignored", failure="tracked and untracked changes")
+        self.assertTrue(pending.exists())
+        pending.unlink()
+        self.git("worktree", "lock", str(self.target))
+        self.clean("--yes", failure="locked")
+        self.git("worktree", "unlock", str(self.target))
+        self.git("worktree", "remove", str(self.target))
+        self.assertIn("Deleted local branch", self.clean("--yes"))
+        self.assertFalse(self.git("for-each-ref", f"refs/heads/{FEATURE}"))
 
 
 if __name__ == "__main__":

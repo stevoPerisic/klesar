@@ -77,6 +77,20 @@ klesar review
 
 If integration moves during submission, `klesar pr` reports a failure. The branch push or PR creation may already have happened. After updating and reviewing, rerun `klesar pr` to update the open PR. Existing branch updates require a normal fast-forward push. Keep an already-pushed feature branch up to date with merges if you want to keep using `klesar pr` on it. GitHub refs remain mutable after submission, so enforce freshness and required approvals through GitHub protection.
 
+The [delivery recovery demo](demo/README.md) reproduces a base change during submission and verifies the recovery on GitHub.
+
+## Clean up after merge
+
+From the primary checkout, run `klesar clean` with the name you passed to `start`.
+
+```sh
+klesar clean invoice-export
+```
+
+Klesar verifies that GitHub merged a PR for the exact local feature commit, including after a squash or rebase merge. It shows the worktree, local branch, and any ignored paths before asking for confirmation. Confirming removes the worktree, its Klesar records, the ignored files and directories inside it, and the local feature branch. Review the preview for anything you want to keep, such as a local `.env` file. The command leaves the GitHub branch and artifacts outside the worktree alone.
+
+Use `--dry-run` for a preview without removal. For scripts, `--yes` skips the prompt and stops if ignored paths are present. Use `--yes --discard-ignored` to explicitly include them. Tracked edits, untracked files, in-progress Git operations, locked worktrees, and local commits missing from the merged PR block cleanup. If worktree removal completed before an interruption, run the same command again to finish removing the matching local branch.
+
 ## Trust and local state
 
 **Project checks can execute repository-controlled code with the operator's permissions.** They inherit the environment and can read credentials or modify files the operator can access. Use them only in repositories and worktrees you trust. Ignored files, installed dependencies, Git hooks, and the local environment can affect results. Worktrees share Git metadata and provide filesystem separation for working copies.
