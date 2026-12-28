@@ -12,14 +12,14 @@ import unittest
 
 STABLE = "release/stable"
 FEATURE = "feature/frost-dates"
-CLI = shutil.which("fh")
+CLI = shutil.which("klesar")
 SERVICE = Path(__file__).with_name("fake_service.py").resolve()
 
 
 class StandaloneFlow(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(CLI, "Install the CLI and put fh on PATH before running the tests.")
-        tmp = tempfile.TemporaryDirectory(prefix="mergebound-test-")
+        self.assertIsNotNone(CLI, "Install the CLI and put klesar on PATH before running the tests.")
+        tmp = tempfile.TemporaryDirectory(prefix="klesar-test-")
         self.addCleanup(tmp.cleanup)
         self.sandbox = Path(tmp.name).resolve()
         self.repo = self.sandbox / "Cedar Almanac"
@@ -58,8 +58,8 @@ class StandaloneFlow(unittest.TestCase):
         (self.repo / "verify.sh").write_text(
             'set -eu\n'
             'test "$(wc -l < seasons.txt)" -ge 4\n'
-            'test "$FH_HEAD" = "$(git rev-parse HEAD)"\n'
-            'git merge-base --is-ancestor "$FH_BASE" "$FH_HEAD"\n'
+            'test "$KLESAR_HEAD" = "$(git rev-parse HEAD)"\n'
+            'git merge-base --is-ancestor "$KLESAR_BASE" "$KLESAR_HEAD"\n'
             'if [ "${CHANGE_DURING_CHECK:-}" = yes ]; then\n'
             '    git commit --allow-empty -m "Changed during check"\n'
             'fi\n'
@@ -71,9 +71,9 @@ class StandaloneFlow(unittest.TestCase):
         )
         self.git("add", ".")
         self.git("commit", "-m", "Create seasonal almanac")
-        self.fh("init", "--remote", "delivery", "--integration", STABLE,
+        self.klesar("init", "--remote", "delivery", "--integration", STABLE,
                 "--check", "sh verify.sh", "--check", "test -f seasons.txt")
-        self.git("add", ".mergebound.toml")
+        self.git("add", ".klesar.toml")
         self.git("commit", "-m", "Configure almanac checks")
         self.git("push", "delivery", STABLE)
 
@@ -93,11 +93,11 @@ class StandaloneFlow(unittest.TestCase):
     def git(self, *args, cwd=None, **kwargs):
         return self.command(["git", *args], cwd, **kwargs)
 
-    def fh(self, *args, cwd=None, **kwargs):
+    def klesar(self, *args, cwd=None, **kwargs):
         return self.command([CLI, *args], cwd, **kwargs)
 
     def start(self):
-        return self.fh("start", "frost-dates")
+        return self.klesar("start", "frost-dates")
 
     def commit_feature(self):
         with (self.target / "seasons.txt").open("a", encoding="utf-8") as file:
@@ -114,16 +114,16 @@ class StandaloneFlow(unittest.TestCase):
     def prepare_review(self):
         self.start()
         self.commit_feature()
-        self.fh("check", cwd=self.target)
-        self.fh("review", cwd=self.target, data="reviewed\n")
+        self.klesar("check", cwd=self.target)
+        self.klesar("review", cwd=self.target, data="reviewed\n")
 
     def pr(self, **kwargs):
-        return self.fh("pr", "--title", "Add frost dates", "--body-file", str(self.body),
+        return self.klesar("pr", "--title", "Add frost dates", "--body-file", str(self.body),
                        cwd=self.target, **kwargs)
 
     def metadata(self, name):
         directory = self.git("rev-parse", "--path-format=absolute", "--git-dir", cwd=self.target)
-        return Path(directory) / "mergebound" / f"{name}.json"
+        return Path(directory) / "klesar" / f"{name}.json"
 
     def test_install_to_pr_and_idempotent_retry(self):
         base = self.advance_integration()
@@ -134,10 +134,10 @@ class StandaloneFlow(unittest.TestCase):
         upstream = self.git("for-each-ref", "--format=%(upstream)", f"refs/heads/{FEATURE}", cwd=self.target)
         self.assertFalse(upstream)
         head = self.commit_feature()
-        output = self.fh("check", cwd=self.target)
+        output = self.klesar("check", cwd=self.target)
         self.assertIn(f"Feature head {head}", output)
         self.assertIn(f"Integration base ({STABLE}) {base}", output)
-        self.assertIn("First frost: October 18", self.fh("review", cwd=self.target, data="reviewed\n"))
+        self.assertIn("First frost: October 18", self.klesar("review", cwd=self.target, data="reviewed\n"))
         for record in ("check", "review"):
             snapshot = json.loads(self.metadata(record).read_text(encoding="utf-8"))["snapshot"]
             self.assertEqual((snapshot["head"], snapshot["base"]), (head, base))
@@ -152,71 +152,71 @@ class StandaloneFlow(unittest.TestCase):
     def test_provisioning_rejects_duplicates_invalid_names_and_failed_fetch(self):
         for name in ("../escape", "UPPER", "a/b", "a;echo", "a" * 64):
             with self.subTest(name=name):
-                self.fh("start", name, failure="lowercase")
-        self.fh("start", "frost-dates", failure="fetch failed",
+                self.klesar("start", name, failure="lowercase")
+        self.klesar("start", "frost-dates", failure="fetch failed",
                 extra_env={"FIXTURE_REMOTE": str(self.sandbox / "missing.git")})
         self.assertFalse(self.target.exists())
         self.assertFalse(self.git("for-each-ref", f"refs/heads/{FEATURE}"))
         self.start()
-        self.fh("start", "frost-dates", failure="occupied")
+        self.klesar("start", "frost-dates", failure="occupied")
 
     def test_rejects_primary_nested_detached_mismatched_and_locked_checkouts(self):
         self.start()
         self.commit_feature()
-        self.fh("check", failure="assigned feature")
-        self.fh("start", "other", cwd=self.target, failure="primary checkout")
+        self.klesar("check", failure="assigned feature")
+        self.klesar("start", "other", cwd=self.target, failure="primary checkout")
         subdir = self.target / "subdir"
         subdir.mkdir()
-        self.fh("review", cwd=subdir, failure="checkout root")
+        self.klesar("review", cwd=subdir, failure="checkout root")
         self.git("worktree", "lock", str(self.target))
-        self.fh("check", cwd=self.target, failure="locked")
+        self.klesar("check", cwd=self.target, failure="locked")
         self.git("worktree", "unlock", str(self.target))
         self.git("switch", "--detach", cwd=self.target)
-        self.fh("check", cwd=self.target, failure="Expected branch")
+        self.klesar("check", cwd=self.target, failure="Expected branch")
         self.git("switch", "-c", "feature/other", cwd=self.target)
-        self.fh("check", cwd=self.target, failure="Expected branch")
+        self.klesar("check", cwd=self.target, failure="Expected branch")
         self.git("switch", FEATURE, cwd=self.target)
         moved = self.target.with_name("moved")
         self.git("worktree", "move", str(self.target), str(moved))
-        self.fh("check", cwd=moved, failure="assigned feature")
+        self.klesar("check", cwd=moved, failure="assigned feature")
 
     def test_lifecycle_lock_is_shared_across_worktrees(self):
         self.start()
         self.commit_feature()
-        lockfile = self.repo / ".git" / "mergebound.lock"
+        lockfile = self.repo / ".git" / "klesar.lock"
         with lockfile.open("a") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.fh("check", cwd=self.target, failure="Another fh lifecycle operation")
-            self.fh("start", "other", failure="Another fh lifecycle operation")
+            self.klesar("check", cwd=self.target, failure="Another klesar lifecycle operation")
+            self.klesar("start", "other", failure="Another klesar lifecycle operation")
 
     def test_symlinks_in_worktree_container_and_state_are_rejected(self):
         outside = self.sandbox / "outside"
         outside.mkdir()
         self.target.parent.symlink_to(outside, target_is_directory=True)
-        self.fh("start", "frost-dates", failure="symlink")
+        self.klesar("start", "frost-dates", failure="symlink")
         self.target.parent.unlink()
         self.start()
         self.commit_feature()
         self.metadata("check").symlink_to(outside / "record.json")
-        self.fh("check", cwd=self.target, failure="Invalid Mergebound check record")
+        self.klesar("check", cwd=self.target, failure="Invalid klesar check record")
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_checks_fail_fast_and_head_changes_cannot_be_recorded(self):
         self.start()
         self.commit_feature()
-        output = self.fh("check", cwd=self.target, failure="Check 1 failed", extra_env={"FAIL_CHECK": "yes"})
+        output = self.klesar("check", cwd=self.target, failure="Check 1 failed", extra_env={"FAIL_CHECK": "yes"})
         self.assertNotIn("Running check 2", output)
         self.assertFalse(self.metadata("check").exists())
-        self.fh("check", cwd=self.target, failure="head changed",
+        self.klesar("check", cwd=self.target, failure="head changed",
                 extra_env={"CHANGE_DURING_CHECK": "yes"})
         self.assertFalse(self.metadata("check").exists())
 
     def test_review_requires_passing_checks_and_confirmation(self):
         self.start()
         self.commit_feature()
-        self.fh("review", cwd=self.target, failure="stale check evidence", data="reviewed\n")
-        self.fh("check", cwd=self.target)
-        self.fh("review", cwd=self.target, failure="confirmation was declined", data="no\n")
+        self.klesar("review", cwd=self.target, failure="stale check evidence", data="reviewed\n")
+        self.klesar("check", cwd=self.target)
+        self.klesar("review", cwd=self.target, failure="confirmation was declined", data="no\n")
         self.assertFalse(self.metadata("review").exists())
 
     def test_new_feature_head_invalidates_review_before_github_calls(self):
@@ -232,10 +232,10 @@ class StandaloneFlow(unittest.TestCase):
         output = self.pr(failure="stale review evidence")
         self.assertIn(new_base, output)
         self.assertFalse(self.pr_file.with_suffix(".log").exists())
-        self.fh("check", cwd=self.target, failure=f"Update your feature with delivery/{STABLE}")
+        self.klesar("check", cwd=self.target, failure=f"Update your feature with delivery/{STABLE}")
         self.git("merge", "--no-edit", f"delivery/{STABLE}", cwd=self.target)
-        self.fh("check", cwd=self.target)
-        self.fh("review", cwd=self.target, data="reviewed\n")
+        self.klesar("check", cwd=self.target)
+        self.klesar("review", cwd=self.target, data="reviewed\n")
         self.pr()
 
     def test_pr_reruns_checks_before_push(self):
@@ -268,8 +268,8 @@ class StandaloneFlow(unittest.TestCase):
         self.advance_integration()
         self.git("fetch", "delivery", cwd=self.target)
         self.git("merge", "--no-edit", f"delivery/{STABLE}", cwd=self.target)
-        self.fh("check", cwd=self.target)
-        self.fh("review", cwd=self.target, data="reviewed\n")
+        self.klesar("check", cwd=self.target)
+        self.klesar("review", cwd=self.target, data="reviewed\n")
         self.assertIn("/pull/17", self.pr(extra_env={"FIXTURE_PR_BASE_SHA": old_base}))
         self.assertEqual(self.pr_file.with_suffix(".log").read_text().count("POST "), 1)
 
@@ -282,18 +282,18 @@ class StandaloneFlow(unittest.TestCase):
     def test_check_policy_comes_from_integration_commit(self):
         self.start()
         self.commit_feature()
-        config = self.target / ".mergebound.toml"
+        config = self.target / ".klesar.toml"
         config.write_text(config.read_text().replace("sh verify.sh", "false"), encoding="utf-8")
         self.git("add", config.name, cwd=self.target)
         self.git("commit", "-m", "Propose changing integration checks", cwd=self.target)
-        self.fh("check", cwd=self.target)
+        self.klesar("check", cwd=self.target)
 
     def test_dirty_checkouts_and_git_overrides_are_rejected(self):
         self.start()
         self.commit_feature()
         (self.target / "untracked.txt").touch()
-        self.fh("check", cwd=self.target, failure="tracked and untracked changes")
-        self.fh("check", cwd=self.target, failure="GIT_DIR",
+        self.klesar("check", cwd=self.target, failure="tracked and untracked changes")
+        self.klesar("check", cwd=self.target, failure="GIT_DIR",
                 extra_env={"GIT_DIR": str(self.repo / ".git")})
 
 

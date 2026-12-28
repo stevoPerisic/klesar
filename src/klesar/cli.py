@@ -29,7 +29,7 @@ def primary_checkout(root, integration):
 def initialize(root, args):
     ref = branch_ref(root)
     if args.integration is None and not ref.startswith("refs/heads/"):
-        raise FlowError("Check out the integration branch before running fh init.")
+        raise FlowError("Check out the integration branch before running klesar init.")
     integration = args.integration or ref.removeprefix("refs/heads/")
     config = Config(args.remote, integration, tuple(args.check)).validate(root)
     primary_checkout(root, integration)
@@ -92,12 +92,12 @@ class Feature:
     def load(cls, root, records):
         assignment = records.read("assignment")
         if not isinstance(assignment, dict) or assignment.get("worktree") != str(root):
-            raise FlowError("Use the assigned feature checkout created by fh start.")
+            raise FlowError("Use the assigned feature checkout created by klesar start.")
         fields = ("feature", "remote", "integration", "repository")
         if not all(isinstance(assignment.get(key), str) and assignment[key] for key in fields):
-            raise FlowError("Invalid Mergebound worktree assignment.")
+            raise FlowError("Invalid klesar worktree assignment.")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", assignment["feature"]):
-            raise FlowError("Invalid Mergebound feature name in worktree assignment.")
+            raise FlowError("Invalid klesar feature name in worktree assignment.")
         feature = cls(root, *(assignment[key] for key in fields))
         feature.validate()
         return feature
@@ -117,7 +117,7 @@ class Feature:
         if "locked" in matching[0] or "prunable" in matching[0]:
             raise FlowError("The assigned Git worktree is locked or prunable.")
         if remote_repository(self.root, self.remote) != self.repository:
-            raise FlowError("The configured GitHub repository changed since fh start.")
+            raise FlowError("The configured GitHub repository changed since klesar start.")
         require_clean(self.root)
         return git(self.root, "rev-parse", "HEAD")
 
@@ -135,7 +135,7 @@ class Snapshot:
         base = fetch_base(feature.root, feature.remote, feature.integration)
         config = committed_config(feature.root, base)
         if config.target() != (feature.remote, feature.integration):
-            raise FlowError("The published remote or integration branch changed since fh start.")
+            raise FlowError("The published remote or integration branch changed since klesar start.")
         snapshot = cls(feature, head, base, config)
         snapshot.verify_local()
         print(f"Feature head {head}\nIntegration base ({feature.integration}) {base}", flush=True)
@@ -161,7 +161,7 @@ class Snapshot:
 
     def verify_local(self):
         if self.feature.validate() != self.head:
-            raise FlowError("Feature head changed during the operation. Repeat fh check and fh review.")
+            raise FlowError("Feature head changed during the operation. Repeat klesar check and klesar review.")
 
     def verify_remote(self, submitted=False):
         feature = self.feature
@@ -169,7 +169,7 @@ class Snapshot:
             feature.root, feature.remote, feature.base_ref, feature.head_ref,
         )
         if refs.get(feature.base_ref) != self.base:
-            raise FlowError("Integration base moved. Update the feature and repeat fh check and fh review.")
+            raise FlowError("Integration base moved. Update the feature and repeat klesar check and klesar review.")
         if submitted and refs.get(feature.head_ref) != self.head:
             raise FlowError("The remote feature head does not match the checked commit.")
 
@@ -182,13 +182,13 @@ class Snapshot:
     def require_record(self, records, name):
         record = records.read(name)
         if not isinstance(record, dict) or record.get("snapshot") != self.identity():
-            raise FlowError(f"Missing or stale {name} evidence. Run fh {name} for this head and base.")
+            raise FlowError(f"Missing or stale {name} evidence. Run klesar {name} for this head and base.")
 
 
 def check(snapshot, records):
     records.clear("check")
     snapshot.require_integrated()
-    env = dict(os.environ, FH_HEAD=snapshot.head, FH_BASE=snapshot.base)
+    env = dict(os.environ, KLESAR_HEAD=snapshot.head, KLESAR_BASE=snapshot.base)
     for number, command in enumerate(snapshot.config.checks, start=1):
         print(f"Running check {number} of {len(snapshot.config.checks)}", flush=True)
         run(snapshot.feature.root, "/bin/sh", "-c", command, capture=False, env=env,
@@ -239,7 +239,7 @@ def verified_pr_url(snapshot, value, *, before_push=False):
         ):
             raise FlowError(f"GitHub pull request {side} differs from the verified repository or ref.")
     if not before_push and value["head"].get("sha") != snapshot.head:
-        raise FlowError("GitHub pull request head does not match the verified commit. Retry fh pr.")
+        raise FlowError("GitHub pull request head does not match the verified commit. Retry klesar pr.")
     number = value.get("number")
     if type(number) is not int or number < 1:
         raise FlowError("GitHub did not return a valid pull request number.")
@@ -284,7 +284,7 @@ def submit(snapshot, records, title, body_file):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(prog="fh", description="Verify and submit committed feature work.")
+    parser = argparse.ArgumentParser(prog="klesar", description="Verify and submit committed feature work.")
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="Write the project configuration")
     init.add_argument("--remote", default="origin")
@@ -321,5 +321,5 @@ def main():
                     submit(snapshot, records, args.title, args.body_file)
         return 0
     except (FlowError, OSError, ValueError, EOFError, KeyboardInterrupt) as error:
-        print(f"fh: {error or 'Operation cancelled.'}", file=sys.stderr)
+        print(f"klesar: {error or 'Operation cancelled.'}", file=sys.stderr)
         return 1

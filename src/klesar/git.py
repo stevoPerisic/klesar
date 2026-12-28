@@ -33,7 +33,7 @@ def reject_git_overrides():
     }
     active = sorted(overrides.intersection(os.environ))
     if active:
-        raise FlowError(f"Unset these Git overrides before using fh: {', '.join(active)}")
+        raise FlowError(f"Unset these Git overrides before using klesar: {', '.join(active)}")
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
 
 
@@ -50,7 +50,7 @@ def worktree_records(root):
 def checkout_root(root):
     top = Path(git(root, "rev-parse", "--show-toplevel")).resolve()
     if root != top:
-        raise FlowError(f"Run fh from the checkout root: {top}")
+        raise FlowError(f"Run klesar from the checkout root: {top}")
 
 
 def admin_dir(root, flag):

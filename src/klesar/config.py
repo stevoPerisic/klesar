@@ -6,7 +6,7 @@ import tomllib
 from .git import FlowError, git
 
 
-FILENAME = ".mergebound.toml"
+FILENAME = ".klesar.toml"
 
 
 @dataclass(frozen=True)
