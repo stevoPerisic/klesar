@@ -10,7 +10,7 @@ import sys
 from .config import Config, FILENAME, committed_config
 from .git import (
     FlowError, branch_ref, checkout_root, current_remote_refs,
-    fetch_base, git, reject_git_overrides, remote_repository, require_clean,
+    fetch_base, git, reject_git_overrides, remote_repository, require_clean, require_idle,
     run, worktree_records,
 )
 from .state import Records, lifecycle_lock
@@ -102,11 +102,9 @@ class Feature:
             raise FlowError("Invalid klesar worktree assignment.")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", assignment["feature"]):
             raise FlowError("Invalid klesar feature name in worktree assignment.")
-        feature = cls(root, *(assignment[key] for key in fields))
-        feature.validate()
-        return feature
+        return cls(root, *(assignment[key] for key in fields))
 
-    def validate(self):
+    def validate(self, *, for_cleanup=False):
         checkout_root(self.root)
         primary, *linked = worktree_records(self.root)
         target = feature_path(Path(primary["worktree"]), self.name)
@@ -122,7 +120,14 @@ class Feature:
             raise FlowError("The assigned Git worktree is locked or prunable.")
         if remote_repository(self.root, self.remote) != self.repository:
             raise FlowError("The configured GitHub repository changed since klesar start.")
-        require_clean(self.root)
+        if for_cleanup:
+            require_idle(self.root)
+            for record in linked:
+                path = Path(record["worktree"])
+                if path != self.root and path.is_relative_to(self.root):
+                    raise FlowError(f"Another registered worktree is inside the feature worktree: {path}")
+        else:
+            require_clean(self.root)
         return git(self.root, "rev-parse", "HEAD")
 
 
@@ -317,6 +322,20 @@ def ignored_paths(root):
     return sorted(filter(None, paths.split("\0")))
 
 
+def cleanup_blockers(root):
+    status = git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal",
+                 "--ignore-submodules=none")
+    blockers = {entry[3:]: "untracked" if entry.startswith("?? ") else "uncommitted change"
+                for entry in filter(None, status.split("\0"))}
+    index = git(root, "ls-files", "--stage", "-z")
+    for entry in index.split("\0"):
+        if entry.startswith("160000 "):
+            path = entry.split("\t", 1)[1]
+            if (root / path / ".git").exists():
+                blockers[path] = "initialized submodule"
+    return blockers
+
+
 def clean(root, name, *, dry_run, yes, discard_ignored):
     validate_feature_name(name)
     primary, *linked = worktree_records(root)
@@ -332,8 +351,9 @@ def clean(root, name, *, dry_run, yes, discard_ignored):
         if not target.is_dir():
             raise FlowError(f"The registered feature worktree is missing: {target}")
         feature = Feature.load(target, Records(target))
-        head = feature.validate()
+        head = feature.validate(for_cleanup=True)
         ignored = ignored_paths(target)
+        blockers = cleanup_blockers(target)
     else:
         if target.exists():
             raise FlowError(f"The path belongs to an unassigned worktree or directory: {target}")
@@ -347,6 +367,7 @@ def clean(root, name, *, dry_run, yes, discard_ignored):
         if head is None:
             raise FlowError(f"No assigned worktree or local branch for {name}.")
         ignored = []
+        blockers = {}
 
     number = merged_pr_number(root, feature, head)
     print(f"Merged pull request https://github.com/{feature.repository}/pull/{number}")
@@ -357,18 +378,33 @@ def clean(root, name, *, dry_run, yes, discard_ignored):
         print("Ignored paths that will be removed with the worktree:")
         for path in ignored:
             print(f"  {path!r}")
+    if blockers:
+        print("Local paths that block standard removal:")
+        for path, reason in sorted(blockers.items()):
+            print(f"  {path!r} ({reason})")
     if dry_run:
         return
+    if yes and blockers:
+        raise FlowError("Run without --yes to review the blockers and choose whether to discard them.")
     if yes and ignored and not discard_ignored:
         raise FlowError("Review the listed paths, then run interactively or pass --yes --discard-ignored.")
-    if not yes and input("Proceed with cleanup? [y/N] ").strip().lower() not in {"y", "yes"}:
-        print("Cleanup cancelled.")
-        return
+    if not yes:
+        if blockers:
+            prompt = "Type delete to permanently discard the listed local data and remove the worktree [Enter cancels]: "
+            confirm = {"delete"}
+        else:
+            prompt = "Proceed with cleanup? [y/N] "
+            confirm = {"y", "yes"}
+        if input(prompt).strip().lower() not in confirm:
+            print("Cleanup cancelled.")
+            return
 
     if registered:
-        if feature.validate() != head or ignored_paths(target) != ignored:
-            raise FlowError("The feature or ignored paths changed during preview. Rerun klesar clean.")
-        git(root, "worktree", "remove", str(target), capture=False)
+        if (feature.validate(for_cleanup=True) != head or ignored_paths(target) != ignored
+                or cleanup_blockers(target) != blockers):
+            raise FlowError("The feature or paths changed during preview. Rerun klesar clean.")
+        options = ["--force"] if blockers else []
+        git(root, "worktree", "remove", *options, str(target), capture=False)
         print(f"Removed worktree {target}", flush=True)
     if any(record.get("branch") == feature.head_ref for record in worktree_records(root)):
         raise FlowError(f"The local branch {feature.branch} is now checked out in a worktree.")
@@ -394,7 +430,7 @@ def parse_args():
     cleanup.add_argument("feature", help="Feature name passed to klesar start")
     confirmation = cleanup.add_mutually_exclusive_group()
     confirmation.add_argument("--dry-run", action="store_true", help="Preview what would be removed")
-    confirmation.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    confirmation.add_argument("--yes", action="store_true", help="Skip confirmation when there are no blockers")
     cleanup.add_argument("--discard-ignored", action="store_true", help="Allow --yes to remove ignored paths")
     return parser.parse_args()
 

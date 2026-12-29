@@ -105,9 +105,9 @@ From the primary checkout, run `klesar clean` with the name you passed to `start
 klesar clean invoice-export
 ```
 
-Klesar verifies that GitHub merged a PR for the exact local feature commit, including after a squash or rebase merge. It shows the worktree, local branch, and any ignored paths before asking for confirmation. Confirming removes the worktree, its Klesar records, the ignored files and directories inside it, and the local feature branch. Review the preview for anything you want to keep, such as a local `.env` file. The command leaves the GitHub branch and artifacts outside the worktree alone.
+Klesar verifies that GitHub merged a PR for the exact local feature commit, including after a squash or rebase merge. It shows the worktree, local branch, and any ignored paths before asking for confirmation. If uncommitted changes, untracked files or folders, or initialized submodules block standard Git removal, Klesar lists them too. Type `delete` at that prompt to discard the listed data and finish cleanup, or press Enter to keep the worktree intact.
 
-Use `--dry-run` for a preview without removal. For scripts, `--yes` skips the prompt and stops if ignored paths are present. Use `--yes --discard-ignored` to explicitly include them. Tracked edits, untracked files, in-progress Git operations, locked worktrees, and local commits missing from the merged PR block cleanup. If worktree removal completed before an interruption, run the same command again to finish removing the matching local branch.
+Confirming removes the worktree, its Klesar records, and the local feature branch. The GitHub branch and artifacts outside the worktree are kept. Use `--dry-run` to preview. For scripts, `--yes` skips the prompt when there are no blockers. Pair it with `--discard-ignored` to include ignored paths. In-progress Git operations, locked worktrees, and local commits missing from the merged PR still prevent cleanup. If worktree removal completed before an interruption, run the same command again to finish removing the matching local branch.
 
 ## Trust and local state
 

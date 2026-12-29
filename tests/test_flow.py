@@ -348,16 +348,60 @@ class StandaloneFlow(unittest.TestCase):
         self.assertTrue(self.target.exists())
         self.assertTrue(self.git("for-each-ref", f"refs/heads/{FEATURE}"))
 
-    def test_clean_refuses_local_changes_and_can_finish_branch_removal_after_interruption(self):
+    def test_clean_previews_blockers_and_requires_explicit_discard(self):
+        self.prepare_review()
+        self.pr()
+        self.close_pr(merged=True)
+        tracked = self.target / "seasons.txt"
+        tracked.write_text("Uncommitted changes\n", encoding="utf-8")
+        staged = self.target / "staged.txt"
+        staged.touch()
+        self.git("add", staged.name, cwd=self.target)
+        notes = self.target / "local notes"
+        notes.mkdir()
+        (notes / "draft.txt").touch()
+        self.git("config", "core.excludesFile", str(self.sandbox / "excludes"))
+        (self.sandbox / "excludes").write_text(".env\n", encoding="utf-8")
+        ignored = self.target / ".env"
+        ignored.touch()
+
+        preview = self.clean("--dry-run")
+        for entry in ("'seasons.txt' (uncommitted change)", "'staged.txt' (uncommitted change)",
+                      "'local notes/' (untracked)", "'.env'"):
+            self.assertIn(entry, preview)
+        self.clean("--yes", "--discard-ignored", failure="Run without --yes")
+        self.assertIn("Cleanup cancelled", self.clean(data="y\n"))
+        self.assertEqual(tracked.read_text(encoding="utf-8"), "Uncommitted changes\n")
+        self.assertTrue(staged.exists())
+        self.assertTrue((notes / "draft.txt").exists())
+        self.assertTrue(ignored.exists())
+
+        self.assertIn("Deleted local branch", self.clean(data="delete\n"))
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.git("for-each-ref", f"refs/heads/{FEATURE}"))
+
+    def test_clean_lists_initialized_submodule_even_without_local_changes(self):
+        self.start()
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", str(self.remote), "reference",
+                 cwd=self.target)
+        self.git("commit", "-m", "Add almanac reference", cwd=self.target)
+        self.klesar("check", cwd=self.target)
+        self.klesar("review", cwd=self.target, data="reviewed\n")
+        self.pr()
+        self.close_pr(merged=True)
+        self.assertIn("'reference' (initialized submodule)", self.clean("--dry-run"))
+        self.clean(data="delete\n")
+        self.assertFalse(self.target.exists())
+
+    def test_clean_refuses_locked_or_busy_worktrees_and_can_finish_branch_removal(self):
         self.prepare_review()
         self.pr()
         self.close_pr(merged=True)
         self.clean("--yes", cwd=self.target, failure="primary checkout")
-        pending = self.target / "notes.txt"
-        pending.touch()
-        self.clean("--yes", "--discard-ignored", failure="tracked and untracked changes")
-        self.assertTrue(pending.exists())
-        pending.unlink()
+        operation = self.metadata("assignment").parent.parent / "BISECT_START"
+        operation.touch()
+        self.clean(data="delete\n", failure="in-progress Git operation")
+        operation.unlink()
         self.git("worktree", "lock", str(self.target))
         self.clean("--yes", failure="locked")
         self.git("worktree", "unlock", str(self.target))

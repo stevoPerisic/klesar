@@ -61,7 +61,7 @@ def branch_ref(root):
     return git(root, "rev-parse", "--symbolic-full-name", "HEAD")
 
 
-def require_clean(root):
+def require_idle(root):
     admin = admin_dir(root, "--git-dir")
     operations = (
         "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
@@ -69,6 +69,10 @@ def require_clean(root):
     )
     if any((admin / name).exists() for name in operations):
         raise FlowError("Finish the in-progress Git operation before continuing.")
+
+
+def require_clean(root):
+    require_idle(root)
     if git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"):
         raise FlowError("Commit or move tracked and untracked changes before continuing.")
 
